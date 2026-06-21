@@ -7,11 +7,23 @@ import ctypes
 import os
 import logging
 import threading
-from pynput import keyboard
+import sys
 
 import database as db
 
 logger = logging.getLogger(__name__)
+
+# Detect OS
+is_windows = sys.platform.startswith("win")
+
+# Try to import pynput
+try:
+    from pynput import keyboard
+    has_pynput = True
+except (ImportError, ModuleNotFoundError, Exception) as e:
+    keyboard = None
+    has_pynput = False
+    logger.warning("pynput is not installed or could not be loaded: %s. Keyboard telemetry will be disabled.", e)
 
 # ─── Windows Ctypes Structures ──────────────────────────────────────────────
 
@@ -39,56 +51,71 @@ def _on_press(key):
 
 # ─── Keyboard Hook Setup ─────────────────────────────────────────────────────
 
-try:
-    _listener = keyboard.Listener(on_press=_on_press)
-    _listener.start()
-    logger.info("Telemetry keyboard listener started.")
-except Exception as e:
-    logger.warning("Failed to start keyboard listener: %s. Keyboard stats will read 0.", e)
-    _listener = None
+_listener = None
+if is_windows and has_pynput and keyboard is not None:
+    try:
+        _listener = keyboard.Listener(on_press=_on_press)
+        _listener.start()
+        logger.info("Telemetry keyboard listener started.")
+    except Exception as e:
+        logger.warning("Failed to start keyboard listener: %s. Keyboard stats will read 0.", e)
+        _listener = None
+else:
+    logger.info("Keyboard telemetry disabled (unsupported platform or pynput not installed).")
 
 
 # ─── Telemetry Functions ──────────────────────────────────────────────────────
 
 def _get_idle_time() -> float:
     """Return idle time of the laptop in seconds."""
-    lii = LASTINPUTINFO()
-    lii.cbSize = ctypes.sizeof(lii)
-    if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
-        ticks = ctypes.windll.kernel32.GetTickCount()
-        diff = ticks - lii.dwTime
-        if diff < 0:
-            diff = 0
-        return diff / 1000.0
+    if not is_windows:
+        return 0.0
+    try:
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(lii)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            ticks = ctypes.windll.kernel32.GetTickCount()
+            diff = ticks - lii.dwTime
+            if diff < 0:
+                diff = 0
+            return diff / 1000.0
+    except Exception as e:
+        logger.debug("Failed to get Windows idle time: %s", e)
     return 0.0
 
 
 def _get_active_app() -> tuple:
     """Return the executable name and pid of the active foreground application."""
-    hwnd = ctypes.windll.user32.GetForegroundWindow()
-    if not hwnd:
-        return "Idle", 0
+    if not is_windows:
+        return "Non-Windows OS", 0
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return "Idle", 0
+            
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         
-    pid = ctypes.c_ulong()
-    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h_process = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-    if not h_process:
-        return "Idle", pid.value
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h_process = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not h_process:
+            return "Idle", pid.value
+            
+        buf_size = 260
+        buf = ctypes.create_unicode_buffer(buf_size)
+        size = ctypes.c_ulong(buf_size)
         
-    buf_size = 260
-    buf = ctypes.create_unicode_buffer(buf_size)
-    size = ctypes.c_ulong(buf_size)
-    
-    if ctypes.windll.kernel32.QueryFullProcessImageNameW(h_process, 0, buf, ctypes.byref(size)):
-        path = buf.value
-        process_name = os.path.basename(path)
-    else:
-        process_name = "Unknown"
-        
-    ctypes.windll.kernel32.CloseHandle(h_process)
-    return process_name, pid.value
+        if ctypes.windll.kernel32.QueryFullProcessImageNameW(h_process, 0, buf, ctypes.byref(size)):
+            path = buf.value
+            process_name = os.path.basename(path)
+        else:
+            process_name = "Unknown"
+            
+        ctypes.windll.kernel32.CloseHandle(h_process)
+        return process_name, pid.value
+    except Exception as e:
+        logger.debug("Failed to get active Windows app: %s", e)
+        return "Unknown", 0
 
 
 # ─── Main Thread Loop ────────────────────────────────────────────────────────
