@@ -1,25 +1,8 @@
-# ⬡ HAIOS — Human AI Operating System v1.0
+# ⬡ HAIOS — Human AI Operating System 
 
-> *Your mind, modelled as a machine. Observe it. Optimise it.*
+
 
 HAIOS converts your daily tasks and journal entries into **OS-style cognitive metrics**, visualised through a real-time Task Manager dashboard built with Streamlit and Plotly.
-
----
-
-## Quick Start
-
-```bash
-# 1. Install dependencies
-pip install -r requirements.txt
-
-# 2. (Optional) Load demo data
-python seed_demo_data.py
-
-# 3. Launch the dashboard
-streamlit run app.py
-```
-
----
 
 ## Architecture
 
@@ -50,8 +33,6 @@ haios/
 ---
 
 ## Configuration
-
-All tuneable parameters live in `config.py`:
 
 ```python
 BACKGROUND_DAYS_THRESHOLD = 7   # Days before task becomes "background"
