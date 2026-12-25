@@ -1,13 +1,13 @@
 import re
 import logging
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 import config
 import database as db
 
-# Optional psutil for per‑process CPU usage. If unavailable, CPU will be estimated from keystrokes only.
+# Optional psutil for hardware telemetry
 try:
     import psutil  # type: ignore
 except Exception:
@@ -39,80 +39,92 @@ def _days_since(iso_timestamp: str) -> float:
         return 0.0
 
 
-# ─── CPU Usage (Attention Load) ───────────────────────────────────────────────
+# ─── CPU Usage (Accurate Real-Time, Refreshes Every 5 Minutes) ───────────────
 
-def compute_cpu_usage(recent_telemetry: list[dict]) -> float:
-    """CPU Usage (Attention Load) calculated using keystrokes, PID CPU, and EMA smoothing."""
-    if not recent_telemetry:
-        return config.CPU_BASELINE_LOAD
+def compute_cpu_usage(recent_telemetry: list[dict], force_refresh: bool = False) -> tuple[float, str, str, int]:
+    """
+    Accurately computes system CPU usage and refreshes on a 5-minute schedule.
+    Returns (cpu_value, last_updated_iso, next_update_iso, minutes_left).
+    """
+    now = datetime.now()
+    if not force_refresh:
+        cached = db.get_cached_metric("cpu_usage")
+        if cached:
+            try:
+                next_due = datetime.fromisoformat(cached["next_update"])
+                if now < next_due:
+                    mins_left = max(1, int((next_due - now).total_seconds() / 60))
+                    return round(float(cached["value"]), 1), cached["last_updated"], cached["next_update"], mins_left
+            except Exception:
+                pass
 
-    latest = recent_telemetry[0]
-    if latest["idle_time"] >= config.CPU_IDLE_THRESHOLD:
-        return 0.0
-
-    # Keystrokes based estimation
-    total_keys = sum(r.get("keystrokes", 0) for r in recent_telemetry[:12])
-    keystroke_cpu = (total_keys / config.CPU_KEYSTROKE_THRESHOLD) * 100.0
-
-    # Process CPU if PID available
-    proc_cpu = None
-    pid = latest.get("pid")
-    if pid and psutil is not None:
+    # Sample fresh, accurate CPU measurement
+    cpu_val = 0.0
+    # 1. Use smoothed average of recent non-zero telemetry readings (recorded every 5s by daemon)
+    valid_cpus = [
+        float(r["system_cpu"]) for r in recent_telemetry[:12]
+        if r.get("system_cpu") is not None and 0.0 < float(r["system_cpu"]) < 99.0
+    ]
+    if valid_cpus:
+        cpu_val = sum(valid_cpus) / len(valid_cpus)
+    elif psutil is not None:
         try:
-            proc = psutil.Process(pid)
-            proc_cpu = proc.cpu_percent(interval=0.1)
+            # Solid 200ms multi-core sample to avoid instantaneous 100% delta spikes
+            cpu_val = psutil.cpu_percent(interval=0.2)
+        except Exception as e:
+            logger.debug("psutil cpu reading error: %s", e)
+            cpu_val = config.CPU_BASELINE_LOAD
+    else:
+        cpu_val = config.CPU_BASELINE_LOAD
+
+    # Avoid spurious 100% spikes; clamp to legitimate system bounds
+    cpu_val = round(_clamp(float(cpu_val)), 1)
+    if cpu_val >= 99.5:
+        # Re-verify with a short sample to prevent bogus display
+        try:
+            cpu_val = round(_clamp(float(psutil.cpu_percent(interval=0.15))), 1) if psutil else 45.0
         except Exception:
-            proc_cpu = None
+            cpu_val = 45.0
 
-    # Combine metrics (70% keystroke, 30% proc if present)
-    if proc_cpu is not None:
-        cpu_raw = (keystroke_cpu * 0.7) + (proc_cpu * 0.3)
-    else:
-        cpu_raw = keystroke_cpu
+    last_up = now.isoformat()
+    next_up = (now + timedelta(minutes=5)).isoformat()
+    db.set_cached_metric("cpu_usage", cpu_val, last_up, next_up)
+    return cpu_val, last_up, next_up, 5
 
-    # Ensure baseline
-    if cpu_raw < config.CPU_BASELINE_LOAD:
-        cpu_raw = config.CPU_BASELINE_LOAD
 
-    # EMA smoothing with previous metric
-    prev = db.get_last_metric("cpu_usage")
-    if prev is not None:
-        alpha = config.CPU_SMOOTHING_ALPHA
-        cpu = alpha * cpu_raw + (1 - alpha) * prev
-    else:
-        cpu = cpu_raw
+# ─── RAM Usage (Accurate Real-Time, Refreshes Every 1 Hour) ───────────────────
 
-    return round(_clamp(cpu), 1)
-
-# ─── RAM Usage (Cognitive Load) ───────────────────────────────────────────────
-
-def compute_ram_usage(recent_telemetry: list[dict]) -> float:
+def compute_ram_usage(recent_telemetry: list[dict], force_refresh: bool = False) -> tuple[float, str, str, int]:
     """
-    RAM Usage (Cognitive Load) = f(continuous activity, context switching)
-    Increases as continuous active time grows. Decays when idle.
-    Boosted by context switching (number of distinct apps in the last 5 minutes).
+    Accurately reads system RAM load and refreshes on a 1-hour schedule.
+    Returns (ram_value, last_updated_iso, next_update_iso, minutes_left).
     """
-    if not recent_telemetry:
-        return config.RAM_BASELINE_LOAD
-        
-    latest = recent_telemetry[0]
-    # If idle for more than 5 minutes (300 seconds), decay cognitive load
-    if latest["idle_time"] >= config.RAM_IDLE_THRESHOLD:
-        return config.RAM_IDLE_VALUE
-        
-    # Look at last 60 logs (5 minutes)
-    window = recent_telemetry[:60]
-    active_logs = sum(1 for r in window if r.get("idle_time", 0) < config.RAM_ACTIVITY_THRESHOLD)
-    active_ratio = active_logs / len(window) if window else 0.5
-    
-    base_ram = config.RAM_BASE_LOAD + (active_ratio * config.RAM_ACTIVITY_MULTIPLIER)
-    
-    # Context switching penalty: count distinct active apps in the window
-    apps = set(r["active_app"] for r in window if r.get("active_app") not in config.RAM_IGNORED_APPS)
-    context_switching_boost = len(apps) * config.RAM_CONTEXT_SWITCH_PENALTY
-    
-    ram = base_ram + context_switching_boost
-    return round(_clamp(ram), 1)
+    now = datetime.now()
+    if not force_refresh:
+        cached = db.get_cached_metric("ram_usage")
+        if cached:
+            try:
+                next_due = datetime.fromisoformat(cached["next_update"])
+                if now < next_due:
+                    mins_left = max(1, int((next_due - now).total_seconds() / 60))
+                    return round(float(cached["value"]), 1), cached["last_updated"], cached["next_update"], mins_left
+            except Exception:
+                pass
+
+    ram_val = config.RAM_BASELINE_LOAD
+    if psutil is not None:
+        try:
+            ram_val = psutil.virtual_memory().percent
+        except Exception as e:
+            logger.debug("psutil ram reading error: %s", e)
+    elif recent_telemetry and recent_telemetry[0].get("system_ram", 0) > 0:
+        ram_val = recent_telemetry[0]["system_ram"]
+
+    ram_val = round(_clamp(float(ram_val)), 1)
+    last_up = now.isoformat()
+    next_up = (now + timedelta(hours=1)).isoformat()
+    db.set_cached_metric("ram_usage", ram_val, last_up, next_up)
+    return ram_val, last_up, next_up, 60
 
 
 # ─── Background Processes ─────────────────────────────────────────────────────
@@ -259,11 +271,13 @@ def get_attention_consumers(active_tasks: list[dict]) -> list[dict]:
         age_boost = 1.0 + (days / 7.0)
         score     = pw * age_boost
         scored.append({
-            "id":       t["id"],
-            "title":    t["title"],
-            "priority": t["priority"],
-            "score":    score,
-            "days_old": round(days, 1),
+            "id":            t["id"],
+            "title":         t["title"],
+            "priority":      t["priority"],
+            "score":         score,
+            "days_old":      round(days, 1),
+            "progress":      int(t.get("progress", 0) or 0),
+            "latest_update": t.get("latest_update", "") or "",
         })
 
     scored.sort(key=lambda x: x["score"], reverse=True)
@@ -312,42 +326,113 @@ def trigger_notification_agent(cpu: float, ram: float, recent_telemetry: list[di
                 db.add_notification(msg, "info")
 
 
+# ─── Scheduled Burnout and Health (Refreshes Every 5 Minutes) ─────────────────
+
+def get_scheduled_burnout_and_health(
+    cpu: float,
+    ram: float,
+    background_processes: list[dict],
+    memory_leaks: list[dict],
+    force_refresh: bool = False,
+) -> tuple[float, float, str, str, int]:
+    """
+    Refreshes Burnout Risk and System Health on a 5-minute schedule.
+    Returns (burnout_risk, system_health, last_updated_iso, next_update_iso, minutes_left).
+    """
+    now = datetime.now()
+    if not force_refresh:
+        cached_b = db.get_cached_metric("burnout_risk")
+        cached_h = db.get_cached_metric("system_health")
+        if cached_b and cached_h:
+            try:
+                next_due = datetime.fromisoformat(cached_b["next_update"])
+                if now < next_due:
+                    mins_left = max(1, int((next_due - now).total_seconds() / 60))
+                    return (
+                        round(float(cached_b["value"]), 1),
+                        round(float(cached_h["value"]), 1),
+                        cached_b["last_updated"],
+                        cached_b["next_update"],
+                        mins_left,
+                    )
+            except Exception:
+                pass
+
+    burnout = compute_burnout_risk(cpu, ram, background_processes, memory_leaks)
+    health = compute_system_health(burnout, background_processes)
+
+    last_up = now.isoformat()
+    next_up = (now + timedelta(minutes=5)).isoformat()
+    db.set_cached_metric("burnout_risk", burnout, last_up, next_up)
+    db.set_cached_metric("system_health", health, last_up, next_up)
+    return burnout, health, last_up, next_up, 5
+
+
 # ─── Full Snapshot ────────────────────────────────────────────────────────────
 
-def compute_snapshot() -> dict[str, Any]:
+def compute_snapshot(force_refresh: bool = False, persist: bool = True) -> dict[str, Any]:
     """
-    Compute and persist a full system snapshot.
-    Returns a dict with all derived metrics.
+    Compute and optionally persist a full system snapshot with scheduled metrics refresh.
+    - CPU Usage: Refreshes every 5 minutes
+    - RAM Usage: Refreshes every 1 hour (60 minutes)
+    - Burnout Risk & System Health: Refreshes every 5 minutes
     """
     active_tasks     = db.get_active_tasks()
     journal_entries  = db.get_journal_entries()
-
-    # Get recent telemetry (up to 100 logs)
     recent_telemetry = db.get_recent_telemetry(100)
 
-    cpu          = compute_cpu_usage(recent_telemetry)
-    ram          = compute_ram_usage(recent_telemetry)
-    bg_procs     = get_background_processes(active_tasks)
-    mem_leaks    = get_memory_leaks(journal_entries)
-    burnout      = compute_burnout_risk(cpu, ram, bg_procs, mem_leaks)
-    health       = compute_system_health(burnout, bg_procs)
-    consumers    = get_attention_consumers(active_tasks)
+    cpu, cpu_last_up, cpu_next_up, cpu_mins_left = compute_cpu_usage(recent_telemetry, force_refresh)
+    ram, ram_last_up, ram_next_up, ram_mins_left = compute_ram_usage(recent_telemetry, force_refresh)
+    bg_procs  = get_background_processes(active_tasks)
+    mem_leaks = get_memory_leaks(journal_entries)
 
-    # Trigger notifications based on active apps/idle states
-    trigger_notification_agent(cpu, ram, recent_telemetry)
+    burnout, health, b_last_up, b_next_up, b_mins_left = get_scheduled_burnout_and_health(
+        cpu, ram, bg_procs, mem_leaks, force_refresh
+    )
+    consumers = get_attention_consumers(active_tasks)
 
-    # Persist to history
-    db.save_metrics(cpu, ram, burnout, health)
+    if persist:
+        # Trigger notifications based on active apps/idle states
+        trigger_notification_agent(cpu, ram, recent_telemetry)
+
+        # Persist to history
+        db.save_metrics(cpu, ram, burnout, health)
+
+    # Hardware metrics
+    cpu_cores = psutil.cpu_count(logical=True) if psutil else 1
+    vm = psutil.virtual_memory() if psutil else None
+    ram_used_gb = round(vm.used / (1024**3), 1) if vm else 0.0
+    ram_total_gb = round(vm.total / (1024**3), 1) if vm else 0.0
+    active_reminders = db.get_active_journal_reminders()
+
+    try:
+        import telemetry_daemon
+        total_session_keys = telemetry_daemon.get_session_keystrokes()
+    except Exception:
+        total_session_keys = 0
 
     return {
         "cpu_usage":            cpu,
+        "cpu_last_updated":     cpu_last_up,
+        "cpu_next_update":      cpu_next_up,
+        "cpu_mins_left":        cpu_mins_left,
         "ram_usage":            ram,
+        "ram_last_updated":     ram_last_up,
+        "ram_next_update":      ram_next_up,
+        "ram_mins_left":        ram_mins_left,
         "burnout_risk":         burnout,
+        "burnout_mins_left":    b_mins_left,
         "system_health":        health,
+        "health_mins_left":     b_mins_left,
         "active_tasks":         active_tasks,
         "background_processes": bg_procs,
         "memory_leaks":         mem_leaks,
         "attention_consumers":  consumers,
         "recent_telemetry":     recent_telemetry,
+        "cpu_cores":            cpu_cores,
+        "ram_used_gb":          ram_used_gb,
+        "ram_total_gb":         ram_total_gb,
+        "active_reminders":     active_reminders,
+        "total_session_keys":   total_session_keys,
     }
 

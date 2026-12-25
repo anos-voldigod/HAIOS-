@@ -79,6 +79,26 @@ def init_db() -> None:
         level        TEXT    NOT NULL DEFAULT 'info',
         read         INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS journal_reminders (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        journal_id       INTEGER,
+        content          TEXT    NOT NULL,
+        created_at       TEXT    NOT NULL,
+        last_reminded_at TEXT    NOT NULL,
+        next_remind_at   TEXT    NOT NULL,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        remind_count     INTEGER NOT NULL DEFAULT 0,
+        status           TEXT    NOT NULL DEFAULT 'Active'
+    );
+
+    CREATE TABLE IF NOT EXISTS metrics_cache (
+        metric_key   TEXT PRIMARY KEY,
+        value        REAL NOT NULL,
+        last_updated TEXT NOT NULL,
+        next_update  TEXT NOT NULL,
+        metadata     TEXT DEFAULT ''
+    );
     """
     with get_connection() as conn:
         conn.executescript(ddl)
@@ -91,11 +111,20 @@ def init_db() -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN latest_update TEXT DEFAULT ''")
         except sqlite3.OperationalError:
             pass  # latest_update column already exists
-        # New migration: add pid column to telemetry_logs if missing
+        # Migration: add pid column to telemetry_logs if missing
         try:
             conn.execute("ALTER TABLE telemetry_logs ADD COLUMN pid INTEGER NULL")
         except sqlite3.OperationalError:
-            pass  # pid column already exists or telemetry_logs not yet created
+            pass
+        # Migration: add system_cpu and system_ram columns to telemetry_logs if missing
+        try:
+            conn.execute("ALTER TABLE telemetry_logs ADD COLUMN system_cpu REAL DEFAULT 0.0")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE telemetry_logs ADD COLUMN system_ram REAL DEFAULT 0.0")
+        except sqlite3.OperationalError:
+            pass
     logger.info("Database initialised at %s", config.DB_PATH)
 
 
@@ -162,15 +191,33 @@ def get_active_tasks() -> list[dict]:
 # ─── Journal CRUD ────────────────────────────────────────────────────────────
 
 def add_journal_entry(content: str) -> int:
-    """Insert a journal entry and return its id."""
-    now = datetime.now().isoformat()
+    """Insert a journal entry, return its id, and schedule recurring 60-min reminder."""
+    from datetime import timedelta
+    now = datetime.now()
+    now_iso = now.isoformat()
     with get_connection() as conn:
         cur = conn.execute(
             "INSERT INTO journal_entries (content, timestamp) VALUES (?, ?)",
-            (content.strip(), now),
+            (content.strip(), now_iso),
         )
-    logger.info("Journal entry saved (len=%d)", len(content))
-    return cur.lastrowid
+        journal_id = cur.lastrowid
+        
+        # Schedule 60-min recurring check-in reminder
+        next_remind = (now + timedelta(minutes=60)).isoformat()
+        conn.execute(
+            """INSERT INTO journal_reminders 
+               (journal_id, content, created_at, last_reminded_at, next_remind_at, interval_minutes, remind_count, status)
+               VALUES (?, ?, ?, ?, ?, 60, 0, 'Active')""",
+            (journal_id, content.strip(), now_iso, now_iso, next_remind),
+        )
+        
+        # Also register a notification log
+        conn.execute(
+            "INSERT INTO notifications (timestamp, message, level, read) VALUES (?, ?, 'info', 0)",
+            (now_iso, f"Journal recorded. 60-min recurring reminder activated: '{content.strip()[:35]}...'"),
+        )
+    logger.info("Journal entry saved (id=%d) with 60-min reminder scheduled", journal_id)
+    return journal_id
 
 
 def get_journal_entries(limit: Optional[int] = None) -> list[dict]:
@@ -181,6 +228,68 @@ def get_journal_entries(limit: Optional[int] = None) -> list[dict]:
     with get_connection() as conn:
         rows = conn.execute(sql).fetchall()
     return [dict(r) for r in rows]
+
+
+# ─── Journal Reminders CRUD ──────────────────────────────────────────────────
+
+def add_journal_reminder(journal_id: int, content: str, interval_minutes: int = 60) -> int:
+    """Add a journal reminder manually."""
+    from datetime import timedelta
+    now = datetime.now()
+    now_iso = now.isoformat()
+    next_remind = (now + timedelta(minutes=interval_minutes)).isoformat()
+    with get_connection() as conn:
+        cur = conn.execute(
+            """INSERT INTO journal_reminders 
+               (journal_id, content, created_at, last_reminded_at, next_remind_at, interval_minutes, remind_count, status)
+               VALUES (?, ?, ?, ?, ?, ?, 0, 'Active')""",
+            (journal_id, content.strip(), now_iso, now_iso, next_remind, interval_minutes),
+        )
+        return cur.lastrowid
+
+
+def get_active_journal_reminders() -> list[dict]:
+    """Return all active journal reminders ordered by next_remind_at asc."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM journal_reminders WHERE status = 'Active' ORDER BY next_remind_at ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_all_journal_reminders() -> list[dict]:
+    """Return all journal reminders ordered by created_at desc."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM journal_reminders ORDER BY created_at DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_journal_reminder_sent(reminder_id: int, next_remind_at: str) -> None:
+    """Record that a reminder was dispatched and update the next schedule."""
+    now_iso = datetime.now().isoformat()
+    with get_connection() as conn:
+        conn.execute(
+            """UPDATE journal_reminders 
+               SET last_reminded_at = ?, next_remind_at = ?, remind_count = remind_count + 1 
+               WHERE id = ?""",
+            (now_iso, next_remind_at, reminder_id),
+        )
+
+
+def complete_journal_reminder(reminder_id: int) -> None:
+    """Mark a journal reminder as completed (stops future 60-min recurring alerts)."""
+    with get_connection() as conn:
+        conn.execute("UPDATE journal_reminders SET status = 'Completed' WHERE id = ?", (reminder_id,))
+    logger.info("Journal reminder %d completed", reminder_id)
+
+
+def dismiss_journal_reminder(reminder_id: int) -> None:
+    """Dismiss a journal reminder."""
+    with get_connection() as conn:
+        conn.execute("UPDATE journal_reminders SET status = 'Dismissed' WHERE id = ?", (reminder_id,))
+    logger.info("Journal reminder %d dismissed", reminder_id)
 
 
 # ─── Metrics CRUD ────────────────────────────────────────────────────────────
@@ -213,16 +322,64 @@ def get_last_metric(metric_name: str) -> float | None:
         return row[metric_name] if row else None
 
 
+# ─── Metrics Cache (Scheduled Refresh) ───────────────────────────────────────
+
+def get_cached_metric(metric_key: str) -> dict | None:
+    """Return the cached metric row or None if not found."""
+    try:
+        with get_connection() as conn:
+            row = conn.execute("SELECT * FROM metrics_cache WHERE metric_key = ?", (metric_key,)).fetchone()
+            return dict(row) if row else None
+    except sqlite3.OperationalError:
+        init_db()
+        return None
+
+
+def set_cached_metric(metric_key: str, value: float, last_updated: str, next_update: str, metadata: str = "") -> None:
+    """Store or update a cached metric with its validity window."""
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO metrics_cache (metric_key, value, last_updated, next_update, metadata)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (metric_key, value, last_updated, next_update, metadata),
+            )
+    except sqlite3.OperationalError:
+        init_db()
+        with get_connection() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO metrics_cache (metric_key, value, last_updated, next_update, metadata)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (metric_key, value, last_updated, next_update, metadata),
+            )
+
+
+def clear_metrics_cache() -> None:
+    """Clear all cached metrics to force an immediate refresh on next sample."""
+    try:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM metrics_cache")
+    except sqlite3.OperationalError:
+        init_db()
+
+
 # ─── Telemetry CRUD ──────────────────────────────────────────────────────────
 
-def save_telemetry_log(keystrokes: int, idle_time: float, active_app: str, pid: int | None = None) -> None:
-    """Save a telemetry log entry, optionally including process ID."""
+def save_telemetry_log(
+    keystrokes: int,
+    idle_time: float,
+    active_app: str,
+    pid: int | None = None,
+    system_cpu: float = 0.0,
+    system_ram: float = 0.0,
+) -> None:
+    """Save a telemetry log entry, including process ID and real system CPU & RAM."""
     now = datetime.now().isoformat()
     with get_connection() as conn:
         conn.execute(
-            """INSERT INTO telemetry_logs (timestamp, keystrokes, idle_time, active_app, pid)
-               VALUES (?, ?, ?, ?, ?)""",
-            (now, keystrokes, round(idle_time, 2), active_app, pid),
+            """INSERT INTO telemetry_logs (timestamp, keystrokes, idle_time, active_app, pid, system_cpu, system_ram)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (now, keystrokes, round(idle_time, 2), active_app, pid, round(system_cpu, 2), round(system_ram, 2)),
         )
 
 
